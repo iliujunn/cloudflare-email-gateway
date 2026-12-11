@@ -1,7 +1,9 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
-import { archiveSent, inboxConfigured, mailboxOwner, readMailbox, receiveMail } from "./mailbox.js";
+import {
+  archiveSent, inboxConfigured, mailboxOwner, readMailbox, readMessage, receiveMail, replyRecipients, replyThreadHeaders,
+} from "./mailbox.js";
 import { mailboxContent } from "./mailbox-view.js";
-import { escapeHtml, stripHtml } from "./message-text.js";
+import { escapeHtml, isValidEmail, stripHtml } from "./message-text.js";
 
 const JSON_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
@@ -18,7 +20,7 @@ export default {
     if (request.method === "GET" && ["/", "/sent", "/inbox"].includes(url.pathname)) {
       const access = await requireAccess(request, env);
       if (!access.ok) return access.response;
-      if (url.pathname === "/") return htmlResponse(renderComposePage(env, access.userEmail));
+      if (url.pathname === "/") return showComposer(url, env, access.userEmail);
       return showMailbox(url, env, access.userEmail);
     }
 
@@ -36,6 +38,20 @@ export default {
   },
   email: receiveMail,
 };
+
+async function showComposer(url, env, userEmail) {
+  const replyId = url.searchParams.get("reply");
+  if (!replyId) return htmlResponse(renderComposePage(env, userEmail));
+
+  if (!inboxConfigured(env) || userEmail !== mailboxOwner(env)) {
+    return htmlResponse(renderPage(userEmail, "inbox", mailboxContent("inbox", null, "当前帐号无法回复这封邮件。")), 403);
+  }
+  const message = await readMessage(env.MAIL_DB, userEmail, "inbox", replyId);
+  if (!message) {
+    return htmlResponse(renderPage(userEmail, "inbox", mailboxContent("inbox", { selected: null })), 404);
+  }
+  return htmlResponse(renderComposePage(env, userEmail, message));
+}
 
 async function showMailbox(url, env, userEmail) {
   const folder = url.pathname.slice(1);
@@ -145,6 +161,19 @@ async function handleSendRequest(request, env, options) {
       }, 500);
     }
 
+    let threadHeaders;
+    if (options.owner !== undefined && payload.replyId) {
+      if (!inboxConfigured(env) || options.owner !== mailboxOwner(env)) {
+        return jsonResponse({ error: "当前帐号无法回复这封邮件。" }, 403);
+      }
+      if (typeof payload.replyId !== "string" || payload.replyId.length > 80) {
+        return jsonResponse({ error: "找不到要回复的邮件。" }, 404);
+      }
+      const original = await readMessage(env.MAIL_DB, options.owner, "inbox", payload.replyId);
+      if (!original) return jsonResponse({ error: "找不到要回复的邮件。" }, 404);
+      threadHeaders = replyThreadHeaders(original);
+    }
+
     const headers = {
       Authorization: "Bearer " + env.RESEND_API_KEY,
       "Content-Type": "application/json",
@@ -167,6 +196,7 @@ async function handleSendRequest(request, env, options) {
         text: normalized.text,
         html: normalized.html,
         attachments: normalized.attachments,
+        headers: threadHeaders,
       }),
     });
 
@@ -256,10 +286,6 @@ function normalizeAttachments(value) {
   }
 
   return { files };
-}
-
-function isValidEmail(email) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
 function jsonResponse(body, status = 200) {
@@ -424,6 +450,18 @@ function renderPage(accessUser, active, content) {
     .mail-link:hover { text-decoration: underline; }
     a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
+    .mail-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .mail-reply {
+      border-radius: 7px;
+      background: var(--accent);
+      color: white;
+      padding: 8px 14px;
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 650;
+    }
+    .mail-reply:hover { background: #0d4fdb; }
+
     .mail-workspace {
       width: min(920px, 100%);
       margin-inline: auto;
@@ -484,6 +522,11 @@ function renderPage(accessUser, active, content) {
     .mail-metadata dd { margin: 0; }
     .mail-note { font-size: 13px; }
     .mail-body { padding-top: 18px; border-top: 1px solid var(--line); white-space: pre-wrap; line-height: 1.65; }
+    .reply-context { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+    .reply-context .mail-actions { flex-wrap: wrap; }
+    .reply-context details { margin-top: 8px; color: var(--muted); font-size: 13px; }
+    .reply-context summary { cursor: pointer; width: fit-content; }
+    .reply-context p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow: auto; }
 
     .workspace {
       display: grid;
@@ -507,6 +550,10 @@ function renderPage(accessUser, active, content) {
       display: grid;
       grid-template-rows: auto auto auto minmax(360px, 1fr) auto;
       min-height: calc(100vh - 110px);
+    }
+
+    .composer[data-reply-id]:not([data-reply-id=""]) {
+      grid-template-rows: auto auto auto auto minmax(360px, 1fr) auto;
     }
 
     .message-row {
@@ -917,11 +964,23 @@ function renderPage(accessUser, active, content) {
 </html>`;
 }
 
-function renderComposePage(env, accessUser) {
+function renderComposePage(env, accessUser, original) {
   const fromEmail = env.FROM_EMAIL || "未配置 FROM_EMAIL";
+  const recipients = original ? replyRecipients(original) : [];
+  const subject = original ? original.subject.trim() || "（无主题）" : "";
+  const replySubject = original && !/^re\s*[:：]/i.test(subject) ? "Re: " + subject : subject;
+  const replyContext = original ? `
+        <section class="reply-context" aria-label="原邮件">
+          <div class="mail-actions">
+            <strong>回复邮件</strong>
+            <a class="mail-link" href="/inbox?message=${encodeURIComponent(original.id)}">返回原邮件</a>
+          </div>
+          ${original.body ? `<details><summary>查看原邮件正文</summary><p>${escapeHtml(original.body)}</p></details>` : ""}
+        </section>` : "";
   return renderPage(accessUser, "compose", `
     <main class="workspace">
-      <form class="composer" id="composeForm">
+      <form class="composer" id="composeForm" data-reply-id="${escapeHtml(original?.id || "")}" data-recipients="${escapeHtml(JSON.stringify(recipients))}">
+        ${replyContext}
         <div class="message-row">
           <label for="toInput">收件人</label>
           <div>
@@ -951,7 +1010,7 @@ function renderComposePage(env, accessUser) {
 
         <div class="message-row">
           <label for="subjectInput">主题</label>
-          <input class="subject-input" id="subjectInput" autocomplete="off" placeholder="邮件主题">
+          <input class="subject-input" id="subjectInput" autocomplete="off" placeholder="邮件主题" value="${escapeHtml(replySubject)}">
         </div>
 
         <div class="toolbar" aria-label="格式工具栏">
@@ -1021,7 +1080,7 @@ function renderComposePage(env, accessUser) {
 
         <footer class="composer-footer">
           <div class="send-group">
-            <button class="send-button" id="sendButton" type="submit">发送</button>
+            <button class="send-button" id="sendButton" type="submit">${original ? "发送回复" : "发送"}</button>
             <button class="secondary-button" id="clearButton" type="button">清空</button>
           </div>
           <div class="status" id="status" role="status">准备就绪</div>
@@ -1053,8 +1112,10 @@ function renderComposePage(env, accessUser) {
     </main>
 
   <script>
+    const composeForm = document.getElementById("composeForm");
+    const initialRecipients = JSON.parse(composeForm.dataset.recipients);
     const state = {
-      to: [],
+      to: [...initialRecipients],
       cc: [],
       bcc: [],
       attachments: [],
@@ -1068,6 +1129,7 @@ function renderComposePage(env, accessUser) {
     const replyToInput = document.getElementById("replyToInput");
     const fileInput = document.getElementById("fileInput");
     const attachmentsEl = document.getElementById("attachments");
+    renderRecipients("to");
 
     document.querySelectorAll("[data-toggle]").forEach((button) => {
       button.addEventListener("click", () => {
@@ -1137,13 +1199,13 @@ function renderComposePage(env, accessUser) {
     document.getElementById("clearButton").addEventListener("click", () => {
       if (!confirm("清空当前邮件内容？")) return;
       pendingSend = undefined;
-      state.to = [];
+      state.to = [...initialRecipients];
       state.cc = [];
       state.bcc = [];
       state.attachments = [];
       ["to", "cc", "bcc"].forEach(renderRecipients);
       attachmentsEl.innerHTML = "";
-      subjectInput.value = "";
+      subjectInput.value = subjectInput.defaultValue;
       replyToInput.value = "";
       editor.innerHTML = "";
       fileInput.value = "";
@@ -1173,7 +1235,7 @@ function renderComposePage(env, accessUser) {
       renderAttachments();
     });
 
-    document.getElementById("composeForm").addEventListener("submit", async (event) => {
+    composeForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (sendButton.disabled) return;
       flushAddressInputs();
@@ -1187,6 +1249,7 @@ function renderComposePage(env, accessUser) {
         html: normalizeHtml(editor.innerHTML),
         text: editor.innerText.trim(),
         attachments: state.attachments,
+        replyId: composeForm.dataset.replyId || undefined,
       };
 
       if (!payload.to.length) return setStatus("请至少填写一个收件人", "error");

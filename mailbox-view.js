@@ -61,7 +61,10 @@ function renderMessage(path, message) {
   const bcc = JSON.parse(message.bcc);
   const attachments = JSON.parse(message.attachment_names);
   return `<article class="mail-detail">
-    <a class="mail-link" href="${path}">返回列表</a>
+    <div class="mail-actions">
+      <a class="mail-link" href="${path}">返回列表</a>
+      ${path === "/inbox" ? `<a class="mail-reply" href="/?reply=${encodeURIComponent(message.id)}">回复</a>` : ""}
+    </div>
     <h2>${escapeHtml(message.subject || "（无主题）")}</h2>
     <dl class="mail-metadata">
       <dt>发件人</dt><dd>${escapeHtml(message.sender)}</dd>

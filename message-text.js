@@ -1,3 +1,7 @@
+export function isValidEmail(email) {
+  return typeof email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
 export function stripHtml(html) {
   return html
     .replace(/<style[\s\S]*?<\/style>/gi, "")

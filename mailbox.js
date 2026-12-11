@@ -1,5 +1,5 @@
-import PostalMime, { decodeWords } from "postal-mime";
-import { stripHtml } from "./message-text.js";
+import PostalMime, { addressParser, decodeWords } from "postal-mime";
+import { isValidEmail, stripHtml } from "./message-text.js";
 
 const BODY_LIMIT = 160_000;
 const MIME_LIMIT = 5 * 1024 * 1024;
@@ -65,9 +65,9 @@ async function archiveIncoming(db, owner, message) {
     }
   }
 
-  const messageId = message.headers.get("message-id")?.trim();
-  const digest = messageId && await crypto.subtle.digest("SHA-256", new TextEncoder().encode(
-    JSON.stringify([messageId, message.from, message.to]),
+  const rawMessageId = message.headers.get("message-id")?.trim();
+  const digest = rawMessageId && await crypto.subtle.digest("SHA-256", new TextEncoder().encode(
+    JSON.stringify([rawMessageId, message.from, message.to]),
   ));
   const id = digest
     ? Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")
@@ -82,7 +82,39 @@ async function archiveIncoming(db, owner, message) {
     body,
     attachmentNames,
     note,
+    replyAddresses: replyAddresses(message.headers),
+    messageId: messageIds(rawMessageId)[0],
+    threadReferences: messageIds(message.headers.get("references") || message.headers.get("in-reply-to"))
+      .slice(-10).join(" "),
   });
+}
+
+function replyAddresses(headers) {
+  const replyTo = parsedAddresses(headers.get("reply-to"));
+  return replyTo.length ? replyTo : parsedAddresses(headers.get("from"));
+}
+
+function parsedAddresses(header) {
+  if (!header) return [];
+  const addresses = addressParser(header, { flatten: true }).map(({ address }) => address).filter(isValidEmail);
+  return [...new Set(addresses)].slice(0, 50);
+}
+
+function messageIds(header = "") {
+  return ((header || "").match(/<[^\s<>@]{1,150}@[^\s<>@]{1,150}>/g) || [])
+    .filter((id) => /^[\x21-\x7e]+$/.test(id));
+}
+
+export function replyRecipients(message) {
+  const saved = JSON.parse(message.reply_addresses);
+  return saved.length ? saved : [message.sender].filter(isValidEmail);
+}
+
+export function replyThreadHeaders(message) {
+  const parent = message.message_id;
+  if (!parent) return undefined;
+  const references = message.thread_references.split(" ").filter((id) => id && id !== parent);
+  return { "In-Reply-To": parent, References: [...references, parent].join(" ") };
 }
 
 async function archiveMessage(db, message) {
@@ -90,22 +122,27 @@ async function archiveMessage(db, message) {
   const names = (message.attachmentNames || []).slice(0, 100).map((name) => name.slice(0, 500));
   const note = body.length > BODY_LIMIT ? "正文较长，网页仅显示开头。" : message.note || "";
   await db.prepare(
-    "INSERT INTO mail_messages (id, folder, owner, sender, recipients, cc, bcc, subject, body, attachment_names, archived_at, note)" +
-    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+    "INSERT INTO mail_messages (id, folder, owner, sender, recipients, cc, bcc, subject, body, attachment_names, archived_at, note," +
+    " reply_addresses, message_id, thread_references)" +
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
   ).bind(
     message.id, message.folder, message.owner, message.from,
     JSON.stringify(message.to), JSON.stringify(message.cc || []), JSON.stringify(message.bcc || []),
     message.subject.slice(0, 1000), body.slice(0, BODY_LIMIT), JSON.stringify(names),
     new Date().toISOString(), note,
+    JSON.stringify(message.replyAddresses || []), message.messageId || "", message.threadReferences || "",
   ).run();
+}
+
+export function readMessage(db, owner, folder, id) {
+  return db.prepare("SELECT * FROM mail_messages WHERE folder = ? AND owner = ? AND id = ?")
+    .bind(folder, owner, id).first();
 }
 
 export async function readMailbox(db, owner, folder, params) {
   const messageId = params.get("message");
   if (messageId) {
-    const row = await db.prepare("SELECT * FROM mail_messages WHERE folder = ? AND owner = ? AND id = ?")
-      .bind(folder, owner, messageId).first();
-    return { selected: row };
+    return { selected: await readMessage(db, owner, folder, messageId) };
   }
 
   const before = Number(params.get("before"));
