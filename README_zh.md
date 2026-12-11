@@ -48,6 +48,10 @@ https://email.example.com/
 
 请在 Cloudflare Zero Trust 中为这个自定义域名配置 Access 应用。页面会提交到同一个 Worker 的 `POST /api/send`，用户只需要通过 Access 登录，不需要输入 `CLIENT_TOKEN`。
 
+Resend 接受发信请求后，网页会打开「已发送」。部署前配置 `MAIL_DB` 数据库绑定并运行 `npx wrangler d1 migrations apply MAIL_DB --remote`。列表会显示启用后经网页写信发送的邮件，按 Cloudflare Access 登录邮箱隔离。网页存档保存纯文本正文和附件名。
+
+启用「收件箱」时，将 `INBOX_ADDRESS` 设为域名邮箱，`INBOX_FORWARD_TO` 设为已验证的转发目标。若 Access 登录邮箱与转发目标不同，用 `INBOX_OWNER` 指定登录邮箱。将 `INBOX_ADDRESS` 的邮件路由设为此 Worker。Worker 转发含附件的原邮件，并把新邮件存入网页收件箱。过大或无法解析的邮件在网页中显示邮件头信息。之前收到的邮件可在转发目标邮箱查看。
+
 推荐的 Access 配置方式：
 
 1. 进入 **Zero Trust -> Access controls -> Applications**。
@@ -66,6 +70,7 @@ https://email.example.com/
 | 路由 | 方法 | 用途 | 鉴权方式 |
 | :--- | :--- | :--- | :--- |
 | `/` | `GET` | 打开写信页面。 | Worker 内校验 Cloudflare Access JWT。 |
+| `/sent`、`/inbox` | `GET` | 浏览邮件列表和详情。 | Worker 内校验 Cloudflare Access JWT 和邮箱归属。 |
 | `/api/send` | `POST` | 写信页面提交发信请求。 | Worker 内校验 Cloudflare Access JWT，不使用 `CLIENT_TOKEN`。 |
 | `/` | `POST` | 兼容旧版 JSON API 调用。 | 如果配置了 `CLIENT_TOKEN`，需要 `Authorization: Bearer <CLIENT_TOKEN>`。 |
 

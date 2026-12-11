@@ -1,7 +1,11 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { archiveSent, inboxConfigured, mailboxOwner, readMailbox, receiveMail } from "./mailbox.js";
+import { mailboxContent } from "./mailbox-view.js";
+import { escapeHtml, stripHtml } from "./message-text.js";
 
 const JSON_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
+  "Cache-Control": "no-store",
 };
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -11,16 +15,17 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-    if (request.method === "GET" && url.pathname === "/") {
+    if (request.method === "GET" && ["/", "/sent", "/inbox"].includes(url.pathname)) {
       const access = await requireAccess(request, env);
       if (!access.ok) return access.response;
-      return htmlResponse(renderComposePage(request, env, access.userEmail));
+      if (url.pathname === "/") return htmlResponse(renderComposePage(env, access.userEmail));
+      return showMailbox(url, env, access.userEmail);
     }
 
     if (request.method === "POST" && url.pathname === "/api/send") {
       const access = await requireAccess(request, env);
       if (!access.ok) return access.response;
-      return handleSendRequest(request, env, { requireClientToken: false });
+      return handleSendRequest(request, env, { owner: access.userEmail });
     }
 
     if (request.method === "POST" && url.pathname === "/") {
@@ -29,7 +34,32 @@ export default {
 
     return jsonResponse({ error: "Not Found" }, 404);
   },
+  email: receiveMail,
 };
+
+async function showMailbox(url, env, userEmail) {
+  const folder = url.pathname.slice(1);
+  const sent = url.searchParams.get("sent");
+  if (!userEmail || (folder === "inbox" && inboxConfigured(env) && userEmail !== mailboxOwner(env))) {
+    return htmlResponse(renderPage(userEmail, folder, mailboxContent(folder, null, "当前帐号没有权限查看此邮箱。")), 403);
+  }
+
+  let data;
+  let notice = "";
+  if (!env.MAIL_DB) {
+    notice = "邮件存档尚未配置。";
+  } else if (folder === "inbox" && !inboxConfigured(env)) {
+    notice = "收件箱尚未接入来信。请在现有转发邮箱中查收。";
+  } else {
+    try {
+      data = await readMailbox(env.MAIL_DB, userEmail, folder, url.searchParams);
+    } catch {
+      console.error("Mailbox read failed");
+      notice = "暂时无法读取邮件，请刷新重试。";
+    }
+  }
+  return htmlResponse(renderPage(userEmail, folder, mailboxContent(folder, data, notice, sent)));
+}
 
 async function requireAccess(request, env) {
   const teamDomain = normalizeAccessTeamDomain(env.ACCESS_TEAM_DOMAIN);
@@ -59,14 +89,8 @@ async function requireAccess(request, env) {
       audience,
     });
 
-    return {
-      ok: true,
-      userEmail: String(
-        payload.email ||
-        request.headers.get("Cf-Access-Authenticated-User-Email") ||
-        "已认证用户",
-      ),
-    };
+    const userEmail = typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "";
+    return { ok: true, userEmail };
   } catch {
     return {
       ok: false,
@@ -121,12 +145,18 @@ async function handleSendRequest(request, env, options) {
       }, 500);
     }
 
+    const headers = {
+      Authorization: "Bearer " + env.RESEND_API_KEY,
+      "Content-Type": "application/json",
+    };
+    const requestKey = request.headers.get("Idempotency-Key");
+    if (options.owner && requestKey && /^[a-f0-9-]{36}$/i.test(requestKey)) {
+      headers["Idempotency-Key"] = "webmail/" + requestKey;
+    }
+
     const response = await fetch("https://api.resend.com/emails", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${env.RESEND_API_KEY}`,
-        "Content-Type": "application/json",
-      },
+      headers,
       body: JSON.stringify({
         from: fromEmail,
         to: normalized.to,
@@ -145,7 +175,18 @@ async function handleSendRequest(request, env, options) {
       return jsonResponse({ success: false, error: data }, response.status);
     }
 
-    return jsonResponse({ success: true, id: data.id });
+    if (!options.owner) return jsonResponse({ success: true, id: data.id });
+
+    let archived = false;
+    if (env.MAIL_DB && typeof data.id === "string") {
+      try {
+        await archiveSent(env.MAIL_DB, options.owner, fromEmail, normalized, data.id);
+        archived = true;
+      } catch {
+        console.error("Sent email archive write failed");
+      }
+    }
+    return jsonResponse({ success: true, id: data.id, archived });
   } catch (error) {
     return jsonResponse({ error: error.message || "Unexpected error" }, 500);
   }
@@ -221,23 +262,6 @@ function isValidEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
-function stripHtml(html) {
-  return html
-    .replace(/<style[\s\S]*?<\/style>/gi, "")
-    .replace(/<script[\s\S]*?<\/script>/gi, "")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(p|div|h[1-6]|li|tr)>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
-
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -245,24 +269,35 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-function htmlResponse(body) {
+function htmlResponse(body, status = 200) {
   return new Response(body, {
+    status,
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     },
   });
 }
 
-function renderComposePage(request, env, accessUser) {
-  const fromEmail = env.FROM_EMAIL || "未配置 FROM_EMAIL";
-
+function renderPage(accessUser, active, content) {
+  const sections = [
+    ["inbox", "/inbox", "收件箱"],
+    ["sent", "/sent", "已发送"],
+    ["compose", "/", "写邮件"],
+  ];
+  const navigation = sections.map(([key, path, label]) =>
+    '<a href="' + path + '"' + (key === active ? ' aria-current="page"' : '') + '>' + label + '</a>'
+  ).join("");
+  const title = sections.find(([key]) => key === active)[2];
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>写邮件</title>
+  <title>${title} · My Mail</title>
   <style>
     :root {
       color-scheme: light;
@@ -360,6 +395,95 @@ function renderComposePage(request, env, accessUser) {
       text-align: right;
       max-width: 40vw;
     }
+
+    .mail-nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .mail-nav a, .mail-link {
+      color: var(--accent);
+      text-decoration: none;
+      font-weight: 650;
+    }
+
+    .mail-nav a {
+      padding: 8px 12px;
+      border-radius: 7px;
+      font-size: 14px;
+      white-space: nowrap;
+      color: var(--muted);
+    }
+
+    .mail-nav a:hover, .mail-nav a[aria-current="page"] {
+      background: var(--accent-weak);
+      color: #0d3f9f;
+    }
+
+    .mail-link:hover { text-decoration: underline; }
+    a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    .mail-workspace {
+      width: min(920px, 100%);
+      margin-inline: auto;
+      padding: 20px 24px 32px;
+    }
+
+    .mail-card {
+      min-width: 0;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      box-shadow: var(--shadow);
+    }
+
+    .mail-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 18px 22px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .mail-heading h1 { margin: 0; font-size: 21px; }
+    .mail-link, .mail-contact, .mail-preview, .mail-row-meta { font-size: 13px; }
+    .mail-list { list-style: none; margin: 0; padding: 0; }
+    .mail-list li + li { border-top: 1px solid var(--line); }
+
+    .mail-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 16px;
+      padding: 14px 22px;
+      text-decoration: none;
+      color: var(--text);
+    }
+
+    .mail-row:hover { background: #f3f7ff; }
+    .mail-row-text, .mail-row-meta { display: grid; align-content: start; gap: 4px; }
+    .mail-row-text > span, .mail-row-text > strong {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .mail-row-meta { justify-items: end; text-align: right; }
+    .mail-contact, .mail-preview, .mail-row-meta, .mail-note { color: var(--muted); }
+    .mail-badge { background: var(--accent-weak); color: #0d3f9f; border-radius: 6px; padding: 3px 7px; }
+    .mail-pagination { display: flex; gap: 18px; padding: 14px 22px; }
+    .mail-pagination:empty { display: none; }
+    .empty-mail { color: var(--muted); padding: 32px 22px; margin: 0; }
+    .empty-mail .mail-link { margin-inline-start: 8px; }
+    .mail-alert { background: #eaf9f0; color: var(--success); margin: 16px 22px; border-radius: 7px; padding: 10px 12px; }
+    .mail-alert-warning { background: #fff3dd; color: #754100; }
+    .mail-detail { padding: 22px; overflow-wrap: anywhere; }
+    .mail-detail h2 { margin: 14px 0; font-size: 24px; }
+    .mail-metadata { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; margin: 0 0 20px; font-size: 14px; }
+    .mail-metadata dt { color: var(--muted); }
+    .mail-metadata dd { margin: 0; }
+    .mail-note { font-size: 13px; }
+    .mail-body { padding-top: 18px; border-top: 1px solid var(--line); white-space: pre-wrap; line-height: 1.65; }
 
     .workspace {
       display: grid;
@@ -737,7 +861,7 @@ function renderComposePage(request, env, accessUser) {
 
     @media (max-width: 640px) {
       .topbar {
-        align-items: flex-start;
+        flex-wrap: wrap;
         padding: 12px 14px;
       }
 
@@ -745,7 +869,7 @@ function renderComposePage(request, env, accessUser) {
         display: none;
       }
 
-      .workspace {
+      .workspace, .mail-workspace {
         padding: 12px;
       }
 
@@ -781,13 +905,21 @@ function renderComposePage(request, env, accessUser) {
       <div class="brand">
         <div class="brand-mark">M</div>
         <div class="brand-title">
-          <strong>写邮件</strong>
-          <span>Cloudflare Access 保护的发信入口</span>
+          <strong>My Mail</strong>
         </div>
       </div>
+      <nav class="mail-nav" aria-label="邮件导航">${navigation}</nav>
       <div class="identity">${escapeHtml(accessUser || "Access 用户")}</div>
     </header>
+    ${content}
+  </div>
+</body>
+</html>`;
+}
 
+function renderComposePage(env, accessUser) {
+  const fromEmail = env.FROM_EMAIL || "未配置 FROM_EMAIL";
+  return renderPage(accessUser, "compose", `
     <main class="workspace">
       <form class="composer" id="composeForm">
         <div class="message-row">
@@ -917,13 +1049,8 @@ function renderComposePage(request, env, accessUser) {
           <div class="attachments" id="attachments"></div>
         </section>
 
-        <section class="side-section">
-          <h2>发送说明</h2>
-          <p>此页面已要求 Cloudflare Access JWT 验证；页面提交到同一个 Worker 的 <strong>/api/send</strong>，不会要求填写 CLIENT_TOKEN。</p>
-        </section>
       </aside>
     </main>
-  </div>
 
   <script>
     const state = {
@@ -932,6 +1059,7 @@ function renderComposePage(request, env, accessUser) {
       bcc: [],
       attachments: [],
     };
+    let pendingSend;
 
     const editor = document.getElementById("editor");
     const statusEl = document.getElementById("status");
@@ -956,7 +1084,7 @@ function renderComposePage(request, env, accessUser) {
       const input = box.querySelector("input");
 
       input.addEventListener("keydown", (event) => {
-        if (["Enter", "Tab", ",", ";"].includes(event.key)) {
+        if (["Enter", ",", ";"].includes(event.key)) {
           event.preventDefault();
           addAddresses(field, input.value);
           input.value = "";
@@ -1008,6 +1136,7 @@ function renderComposePage(request, env, accessUser) {
 
     document.getElementById("clearButton").addEventListener("click", () => {
       if (!confirm("清空当前邮件内容？")) return;
+      pendingSend = undefined;
       state.to = [];
       state.cc = [];
       state.bcc = [];
@@ -1046,6 +1175,7 @@ function renderComposePage(request, env, accessUser) {
 
     document.getElementById("composeForm").addEventListener("submit", async (event) => {
       event.preventDefault();
+      if (sendButton.disabled) return;
       flushAddressInputs();
 
       const payload = {
@@ -1066,20 +1196,28 @@ function renderComposePage(request, env, accessUser) {
       sendButton.disabled = true;
       setStatus("正在发送...");
 
+      const body = JSON.stringify(payload);
+      if (!pendingSend || pendingSend.body !== body) {
+        pendingSend = { body, key: crypto.randomUUID() };
+      }
       try {
         const response = await fetch("/api/send", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": pendingSend.key,
+          },
+          body,
         });
+        if (response.redirected) throw new Error("登录已过期，请重新登录后重试。");
         const data = await response.json();
         if (!response.ok || !data.success) {
           throw new Error(readableError(data));
         }
-        setStatus("发送成功" + (data.id ? "：" + data.id : ""), "success");
+        pendingSend = undefined;
+        window.location.replace(data.archived ? "/sent?sent=1" : "/sent?sent=unarchived");
       } catch (error) {
         setStatus(error.message || "发送失败", "error");
-      } finally {
         sendButton.disabled = false;
       }
     });
@@ -1192,15 +1330,5 @@ function renderComposePage(request, env, accessUser) {
       return (bytes / 1024 / 1024).toFixed(1) + " MB";
     }
   </script>
-</body>
-</html>`;
-}
-
-function escapeHtml(value) {
-  return String(value)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+`);
 }

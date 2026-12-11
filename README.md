@@ -46,6 +46,10 @@ This opens a webmail-like compose page for manually sending email. It supports:
 
 Protect the custom domain with a Cloudflare Access application. The compose page sends through the same Worker at `POST /api/send`, so users only sign in with Access and do not need to enter `CLIENT_TOKEN`.
 
+After Resend accepts a message, the composer opens **Sent**. Configure the `MAIL_DB` D1 binding and apply the migrations with `npx wrangler d1 migrations apply MAIL_DB --remote` before deploying. Sent shows mail sent through the composer after setup, scoped to the signed Cloudflare Access identity. The archive stores text and attachment names.
+
+To enable **Inbox**, set `INBOX_ADDRESS` to the custom email address and `INBOX_FORWARD_TO` to the verified forwarding address. If the intended Cloudflare Access sign-in uses another email, set `INBOX_OWNER` to that address. Route `INBOX_ADDRESS` to this Worker using Email Routing. The Worker forwards the original email, including attachments, and archives new mail for the inbox owner. For large or unparseable messages, the inbox shows their headers. Earlier forwarded mail remains in the destination mailbox.
+
 Recommended Access setup:
 
 1. Go to **Zero Trust -> Access controls -> Applications**.
@@ -62,6 +66,7 @@ Recommended Access setup:
 | Route | Method | Purpose | Authentication |
 | :--- | :--- | :--- | :--- |
 | `/` | `GET` | Opens the compose page. | Worker validates the Cloudflare Access JWT. |
+| `/sent`, `/inbox` | `GET` | List and open archived mail. | Worker validates the Cloudflare Access JWT and mailbox owner. |
 | `/api/send` | `POST` | Used by the compose page to send email. | Worker validates the Cloudflare Access JWT; no `CLIENT_TOKEN`. |
 | `/` | `POST` | Legacy JSON API for programmatic sending. | Uses `Authorization: Bearer <CLIENT_TOKEN>` when `CLIENT_TOKEN` is configured. |
 

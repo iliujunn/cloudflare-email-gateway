@@ -12,7 +12,8 @@
   "license": "ISC",
   "type": "module",
   "dependencies": {
-    "jose": "^6.1.2"
+    "jose": "^6.1.2",
+    "postal-mime": "^4.2.1"
   },
   "devDependencies": {
     "wrangler": "^4.100.0"
